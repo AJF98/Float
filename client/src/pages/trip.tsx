@@ -177,7 +177,6 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Calendar } from "@/components/ui/calendar";
-import type { DateRange } from "react-day-picker";
 import { DateTimePicker } from "@/components/ui/date-time-picker";
 import {
   clearExternalRedirect,
@@ -4274,15 +4273,21 @@ function FlightCoordination({
     airlineCode: "",
     departureAirport: "",
     departureCode: "",
-    departureTime: "",
     arrivalAirport: "",
     arrivalCode: "",
-    arrivalTime: "",
+    outboundDate: "",
+    outboundDepartTime: "",
+    outboundArriveTime: "",
+    returnFlightNumber: "",
+    returnDate: "",
+    returnDepartTime: "",
+    returnArriveTime: "",
     price: "",
     aircraft: "",
     status: "confirmed",
     bookingUrl: "",
   });
+  const [manualTripType, setManualTripType] = useState<TripFlightType>("roundtrip");
   const [manualDepartureHasSelected, setManualDepartureHasSelected] = useState(false);
   const [manualArrivalHasSelected, setManualArrivalHasSelected] = useState(false);
   const [editingFlight, setEditingFlight] = useState<FlightWithDetails | null>(null);
@@ -4816,11 +4821,10 @@ function FlightCoordination({
   ]);
 
   const resetManualFlightForm = useCallback(() => {
-    const raw = trip?.startDate;
-    const dateStr = raw
-      ? (typeof raw === "string" ? raw.slice(0, 10) : format(new Date(raw as string | Date), "yyyy-MM-dd"))
-      : "";
-    const defaultDate = dateStr ? `${dateStr}T00:00` : "";
+    const toDateOnly = (raw: unknown) =>
+      raw
+        ? (typeof raw === "string" ? raw.slice(0, 10) : format(new Date(raw as string | Date), "yyyy-MM-dd"))
+        : "";
 
     setManualFlightData({
       flightNumber: "",
@@ -4828,19 +4832,25 @@ function FlightCoordination({
       airlineCode: "",
       departureAirport: "",
       departureCode: "",
-      departureTime: defaultDate,
       arrivalAirport: "",
       arrivalCode: "",
-      arrivalTime: defaultDate,
+      outboundDate: toDateOnly(trip?.startDate),
+      outboundDepartTime: "",
+      outboundArriveTime: "",
+      returnFlightNumber: "",
+      returnDate: toDateOnly(trip?.endDate),
+      returnDepartTime: "",
+      returnArriveTime: "",
       price: "",
       aircraft: "",
       status: "confirmed",
       bookingUrl: "",
     });
+    setManualTripType("roundtrip");
     setManualDepartureHasSelected(false);
     setManualArrivalHasSelected(false);
     setEditingFlight(null);
-  }, [trip?.startDate]);
+  }, [trip?.startDate, trip?.endDate]);
 
   const openManualFlightForm = useCallback(() => {
     resetManualFlightForm();
@@ -4872,6 +4882,9 @@ function FlightCoordination({
 
   const handleEditFlight = useCallback(
     (flight: FlightWithDetails) => {
+      const departureLocal = toDateTimeLocalValue(flight.departureTime as string);
+      const arrivalLocal = toDateTimeLocalValue(flight.arrivalTime as string);
+
       setEditingFlight(flight);
       setManualFlightData({
         flightNumber: flight.flightNumber ?? "",
@@ -4879,10 +4892,15 @@ function FlightCoordination({
         airlineCode: flight.airlineCode ?? "",
         departureAirport: flight.departureAirport ?? "",
         departureCode: flight.departureCode ?? "",
-        departureTime: toDateTimeLocalValue(flight.departureTime as string),
         arrivalAirport: flight.arrivalAirport ?? "",
         arrivalCode: flight.arrivalCode ?? "",
-        arrivalTime: toDateTimeLocalValue(flight.arrivalTime as string),
+        outboundDate: departureLocal.slice(0, 10),
+        outboundDepartTime: departureLocal.slice(11, 16),
+        outboundArriveTime: arrivalLocal.slice(11, 16),
+        returnFlightNumber: "",
+        returnDate: "",
+        returnDepartTime: "",
+        returnArriveTime: "",
         price:
           typeof flight.price === "number" && Number.isFinite(flight.price)
             ? flight.price.toString()
@@ -4891,6 +4909,7 @@ function FlightCoordination({
         status: flight.status ?? "confirmed",
         bookingUrl: flight.purchaseUrl ?? "",
       });
+      setManualTripType("oneway");
       setManualDepartureHasSelected(Boolean(flight.departureCode));
       setManualArrivalHasSelected(Boolean(flight.arrivalCode));
       setIsManualFlightFormOpen(true);
@@ -4899,17 +4918,28 @@ function FlightCoordination({
   );
 
   const createFlightMutation = useMutation({
-    mutationFn: async (flightData: InsertFlight) => {
-      return apiRequest(`/api/trips/${tripId}/flights`, {
-        method: "POST",
-        body: flightData,
-      });
+    mutationFn: async (flightData: InsertFlight | InsertFlight[]) => {
+      const payloads = Array.isArray(flightData) ? flightData : [flightData];
+      const results = [];
+      for (const payload of payloads) {
+        results.push(
+          await apiRequest(`/api/trips/${tripId}/flights`, {
+            method: "POST",
+            body: payload,
+          }),
+        );
+      }
+      return results;
     },
-    onSuccess: async () => {
+    onSuccess: async (_data, variables) => {
+      const count = Array.isArray(variables) ? variables.length : 1;
       await queryClient.invalidateQueries({ queryKey: [`/api/trips/${tripId}/flights`] });
       toast({
-        title: "Flight added",
-        description: "Your flight has been saved to the trip.",
+        title: count > 1 ? "Round trip added" : "Flight added",
+        description:
+          count > 1
+            ? "Your outbound and return flights have been saved to the trip."
+            : "Your flight has been saved to the trip.",
       });
       closeManualFlightForm();
     },
@@ -4946,23 +4976,33 @@ function FlightCoordination({
     },
   });
 
-  // Mutation for proposing a new flight from the form
+  // Mutation for proposing one or more new flights from the form
   const proposeNewFlightMutation = useMutation({
-    mutationFn: async (flightData: InsertFlight & { votingDeadline?: string }) => {
-      const response = await apiRequest(`/api/trips/${tripId}/proposals/flights`, {
-        method: "POST",
-        body: {
-          ...flightData,
-          tripId,
-          votingDeadline: flightData.votingDeadline || null,
-        },
-      });
-      return response.json();
+    mutationFn: async (
+      flightData:
+        | (InsertFlight & { votingDeadline?: string })
+        | (InsertFlight & { votingDeadline?: string })[],
+    ) => {
+      const payloads = Array.isArray(flightData) ? flightData : [flightData];
+      const results = [];
+      for (const payload of payloads) {
+        const response = await apiRequest(`/api/trips/${tripId}/proposals/flights`, {
+          method: "POST",
+          body: {
+            ...payload,
+            tripId,
+            votingDeadline: payload.votingDeadline || null,
+          },
+        });
+        results.push(await response.json());
+      }
+      return results;
     },
-    onSuccess: async () => {
+    onSuccess: async (_data, variables) => {
+      const count = Array.isArray(variables) ? variables.length : 1;
       await queryClient.invalidateQueries({ queryKey: [`/api/trips/${tripId}/proposals/flights`] });
       await queryClient.invalidateQueries({ queryKey: [`/api/trips/${tripId}/flights`] });
-      toast({ title: "Flight proposed to group!" });
+      toast({ title: count > 1 ? "Round trip proposed to group!" : "Flight proposed to group!" });
       closeManualFlightForm();
     },
     onError: (error: any) => {
@@ -5117,17 +5157,34 @@ function FlightCoordination({
   );
 
   const handleManualSubmit = useCallback(() => {
+    const isManualRoundTrip = !editingFlight && manualTripType === "roundtrip";
+
     if (
       !manualFlightData.flightNumber ||
       !manualFlightData.airline ||
       !manualFlightData.departureAirport ||
       !manualFlightData.arrivalAirport ||
-      !manualFlightData.departureTime ||
-      !manualFlightData.arrivalTime
+      !manualFlightData.outboundDate ||
+      !manualFlightData.outboundDepartTime ||
+      !manualFlightData.outboundArriveTime
     ) {
       toast({
         title: "Missing information",
         description: "Please fill in all required fields before saving.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    if (
+      isManualRoundTrip &&
+      (!manualFlightData.returnDate ||
+        !manualFlightData.returnDepartTime ||
+        !manualFlightData.returnArriveTime)
+    ) {
+      toast({
+        title: "Return flight incomplete",
+        description: "Add the return date and times, or switch to one-way.",
         variant: "destructive",
       });
       return;
@@ -5219,10 +5276,35 @@ function FlightCoordination({
 
     const normalizeAirportName = (value: string) => value.trim();
 
-    const departureTime = new Date(manualFlightData.departureTime);
-    const arrivalTime = new Date(manualFlightData.arrivalTime);
+    // Builds departure/arrival timestamps for one leg. The arrival lands on the
+    // same date as the departure, rolling to the next day when the arrival
+    // time-of-day is earlier than the departure (overnight flights).
+    const buildLegTimes = (dateStr: string, departTimeStr: string, arriveTimeStr: string) => {
+      const departure = new Date(`${dateStr}T${departTimeStr}`);
+      const arrival = new Date(`${dateStr}T${arriveTimeStr}`);
+      if (Number.isNaN(departure.getTime()) || Number.isNaN(arrival.getTime())) {
+        return null;
+      }
+      if (arrival.getTime() < departure.getTime()) {
+        arrival.setDate(arrival.getDate() + 1);
+      }
+      return { departure, arrival };
+    };
 
-    if (Number.isNaN(departureTime.getTime()) || Number.isNaN(arrivalTime.getTime())) {
+    const outboundTimes = buildLegTimes(
+      manualFlightData.outboundDate,
+      manualFlightData.outboundDepartTime,
+      manualFlightData.outboundArriveTime,
+    );
+    const returnTimes = isManualRoundTrip
+      ? buildLegTimes(
+          manualFlightData.returnDate,
+          manualFlightData.returnDepartTime,
+          manualFlightData.returnArriveTime,
+        )
+      : null;
+
+    if (!outboundTimes || (isManualRoundTrip && !returnTimes)) {
       toast({
         title: "Invalid date",
         description: "Enter valid departure and arrival dates before saving.",
@@ -5230,6 +5312,9 @@ function FlightCoordination({
       });
       return;
     }
+
+    const departureTime = outboundTimes.departure;
+    const arrivalTime = outboundTimes.arrival;
 
     const parsedPrice = manualFlightData.price ? Number(manualFlightData.price) : null;
     const normalizedPrice = parsedPrice !== null && Number.isFinite(parsedPrice) ? parsedPrice : null;
@@ -5245,7 +5330,7 @@ function FlightCoordination({
       arrivalAirport: normalizeAirportName(manualFlightData.arrivalAirport),
       arrivalCode,
       arrivalTime,
-      flightType: null,
+      flightType: isManualRoundTrip ? "outbound" : null,
       status: manualFlightData.status || "confirmed",
       bookingReference: null,
       seatClass: null,
@@ -5274,11 +5359,35 @@ function FlightCoordination({
       return;
     }
 
+    const payloads: InsertFlight[] = [payloadWithUser as InsertFlight];
+
+    if (isManualRoundTrip && returnTimes) {
+      const returnFlightNumber =
+        manualFlightData.returnFlightNumber.trim().toUpperCase() || normalizedFlightNumber;
+      const returnAirlineCode =
+        airlineCodeFromFlightNumber(returnFlightNumber) ?? airlineCode;
+
+      payloads.push({
+        ...payloadWithUser,
+        flightNumber: returnFlightNumber,
+        airlineCode: returnAirlineCode,
+        departureAirport: normalizeAirportName(manualFlightData.arrivalAirport),
+        departureCode: arrivalCode,
+        departureTime: returnTimes.departure,
+        arrivalAirport: normalizeAirportName(manualFlightData.departureAirport),
+        arrivalCode: departureCode,
+        arrivalTime: returnTimes.arrival,
+        flightType: "return",
+      } as InsertFlight);
+    }
+
     if (flightMode === "PROPOSE") {
       const votingDeadline = flightVotingDeadline ? new Date(flightVotingDeadline).toISOString() : undefined;
-      proposeNewFlightMutation.mutate({ ...payloadWithUser, votingDeadline } as InsertFlight & { votingDeadline?: string });
+      proposeNewFlightMutation.mutate(
+        payloads.map((payload) => ({ ...payload, votingDeadline })) as (InsertFlight & { votingDeadline?: string })[],
+      );
     } else {
-      createFlightMutation.mutate(payloadWithUser as InsertFlight);
+      createFlightMutation.mutate(payloads);
     }
   }, [
     createFlightMutation,
@@ -5286,6 +5395,7 @@ function FlightCoordination({
     flightMode,
     flightVotingDeadline,
     manualFlightData,
+    manualTripType,
     proposeNewFlightMutation,
     toast,
     tripId,
@@ -6009,97 +6119,192 @@ function FlightCoordination({
 
             {/* Section B — Schedule */}
             <div className="rounded-xl bg-[rgba(13,148,136,0.04)] border border-[rgba(13,148,136,0.12)] p-4 space-y-3">
-              <p className="text-[10px] font-semibold uppercase tracking-widest text-[rgba(13,61,57,0.4)]">Schedule</p>
-
-              {/* Date range picker */}
-              <div className="space-y-1">
-                <Label className="text-sm text-[rgba(13,61,57,0.65)] font-medium">
-                  Flight Dates <span className="text-destructive ml-0.5">*</span>
-                </Label>
-                <Popover>
-                  <PopoverTrigger asChild>
-                    <Button
-                      variant="outline"
-                      type="button"
-                      className={cn(
-                        "w-full justify-start text-left font-normal h-auto py-2.5",
-                        !manualFlightData.departureTime && "text-muted-foreground",
-                        "hover:bg-[rgba(13,148,136,0.05)] focus-visible:ring-2 focus-visible:ring-[#0D9488]/40 focus-visible:ring-offset-2",
-                      )}
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-[10px] font-semibold uppercase tracking-widest text-[rgba(13,61,57,0.4)]">Schedule</p>
+                {!editingFlight && (
+                  <ToggleGroup
+                    type="single"
+                    value={manualTripType}
+                    onValueChange={(value) => {
+                      if (value === "roundtrip" || value === "oneway") {
+                        setManualTripType(value);
+                      }
+                    }}
+                    className="rounded-lg bg-[rgba(13,148,136,0.08)] p-0.5"
+                  >
+                    <ToggleGroupItem
+                      value="roundtrip"
+                      className="rounded-md px-3 py-1 text-xs font-medium text-[rgba(13,61,57,0.55)] data-[state=on]:bg-white data-[state=on]:text-[#0D3D39] data-[state=on]:shadow-sm"
                     >
-                      <CalendarIcon className="mr-2 h-4 w-4 opacity-60" />
-                      {(() => {
-                        const dep = manualFlightData.departureTime ? new Date(manualFlightData.departureTime) : null;
-                        const arr = manualFlightData.arrivalTime ? new Date(manualFlightData.arrivalTime) : null;
-                        if (dep && arr && !isNaN(dep.getTime()) && !isNaN(arr.getTime())) {
-                          return <span>{format(dep, "MMM d, yyyy")}<span className="text-muted-foreground"> → </span>{format(arr, "MMM d, yyyy")}</span>;
-                        } else if (dep && !isNaN(dep.getTime())) {
-                          return <span>{format(dep, "MMM d, yyyy")}</span>;
-                        }
-                        return <span className="text-muted-foreground">Select departure and arrival dates</span>;
-                      })()}
-                    </Button>
-                  </PopoverTrigger>
-                  <PopoverContent className="w-auto p-3" align="start">
-                    <Calendar
-                      mode="range"
-                      defaultMonth={manualFlightData.departureTime ? new Date(manualFlightData.departureTime) : undefined}
-                      selected={(() => {
-                        const dep = manualFlightData.departureTime ? new Date(manualFlightData.departureTime) : undefined;
-                        const arr = manualFlightData.arrivalTime ? new Date(manualFlightData.arrivalTime) : undefined;
-                        if (dep && !isNaN(dep.getTime())) {
-                          return { from: dep, to: arr && !isNaN(arr.getTime()) ? arr : undefined } as DateRange;
-                        }
-                        return undefined;
-                      })()}
-                      onSelect={(range) => {
-                        if (range?.from) {
-                          const depTime = manualFlightData.departureTime ? (manualFlightData.departureTime.split('T')[1]?.slice(0, 5) ?? '00:00') : '00:00';
-                          setManualFlightData((prev) => ({ ...prev, departureTime: format(range.from!, 'yyyy-MM-dd') + 'T' + depTime }));
-                        }
-                        if (range?.to) {
-                          const arrTime = manualFlightData.arrivalTime ? (manualFlightData.arrivalTime.split('T')[1]?.slice(0, 5) ?? '00:00') : '00:00';
-                          setManualFlightData((prev) => ({ ...prev, arrivalTime: format(range.to!, 'yyyy-MM-dd') + 'T' + arrTime }));
-                        } else if (range?.from) {
-                          const arrTime = manualFlightData.arrivalTime ? (manualFlightData.arrivalTime.split('T')[1]?.slice(0, 5) ?? '00:00') : '00:00';
-                          setManualFlightData((prev) => ({ ...prev, arrivalTime: format(range.from!, 'yyyy-MM-dd') + 'T' + arrTime }));
-                        }
-                      }}
-                      numberOfMonths={2}
-                    />
-                  </PopoverContent>
-                </Popover>
+                      Round-trip
+                    </ToggleGroupItem>
+                    <ToggleGroupItem
+                      value="oneway"
+                      className="rounded-md px-3 py-1 text-xs font-medium text-[rgba(13,61,57,0.55)] data-[state=on]:bg-white data-[state=on]:text-[#0D3D39] data-[state=on]:shadow-sm"
+                    >
+                      One-way
+                    </ToggleGroupItem>
+                  </ToggleGroup>
+                )}
               </div>
 
-              {/* Time inputs */}
-              <div className="grid grid-cols-2 gap-3">
+              {/* Outbound leg */}
+              <div className="space-y-3">
+                {!editingFlight && manualTripType === "roundtrip" && (
+                  <p className="text-xs font-semibold text-[#0D3D39]">Outbound flight</p>
+                )}
                 <div className="space-y-1">
-                  <Label htmlFor="manual-departure-time" className="text-sm text-[rgba(13,61,57,0.65)] font-medium">Departure Time</Label>
-                  <Input
-                    id="manual-departure-time"
-                    type="time"
-                    value={manualFlightData.departureTime ? (manualFlightData.departureTime.split('T')[1]?.slice(0, 5) ?? '') : ''}
-                    onChange={(event) => {
-                      const timePart = event.target.value;
-                      const datePart = manualFlightData.departureTime ? manualFlightData.departureTime.split('T')[0] : format(new Date(), 'yyyy-MM-dd');
-                      setManualFlightData((prev) => ({ ...prev, departureTime: datePart + 'T' + timePart }));
-                    }}
-                  />
+                  <Label className="text-sm text-[rgba(13,61,57,0.65)] font-medium">
+                    Departure Date <span className="text-destructive ml-0.5">*</span>
+                  </Label>
+                  <Popover>
+                    <PopoverTrigger asChild>
+                      <Button
+                        variant="outline"
+                        type="button"
+                        className={cn(
+                          "w-full justify-start text-left font-normal h-auto py-2.5",
+                          !manualFlightData.outboundDate && "text-muted-foreground",
+                          "hover:bg-[rgba(13,148,136,0.05)] focus-visible:ring-2 focus-visible:ring-[#0D9488]/40 focus-visible:ring-offset-2",
+                        )}
+                      >
+                        <CalendarIcon className="mr-2 h-4 w-4 opacity-60" />
+                        {manualFlightData.outboundDate
+                          ? format(new Date(`${manualFlightData.outboundDate}T00:00`), "MMM d, yyyy")
+                          : <span className="text-muted-foreground">Select departure date</span>}
+                      </Button>
+                    </PopoverTrigger>
+                    <PopoverContent className="w-auto p-3" align="start">
+                      <Calendar
+                        mode="single"
+                        defaultMonth={manualFlightData.outboundDate ? new Date(`${manualFlightData.outboundDate}T00:00`) : undefined}
+                        selected={manualFlightData.outboundDate ? new Date(`${manualFlightData.outboundDate}T00:00`) : undefined}
+                        onSelect={(date) => {
+                          if (date) {
+                            setManualFlightData((prev) => ({ ...prev, outboundDate: format(date, "yyyy-MM-dd") }));
+                          }
+                        }}
+                      />
+                    </PopoverContent>
+                  </Popover>
                 </div>
-                <div className="space-y-1">
-                  <Label htmlFor="manual-arrival-time" className="text-sm text-[rgba(13,61,57,0.65)] font-medium">Arrival Time</Label>
-                  <Input
-                    id="manual-arrival-time"
-                    type="time"
-                    value={manualFlightData.arrivalTime ? (manualFlightData.arrivalTime.split('T')[1]?.slice(0, 5) ?? '') : ''}
-                    onChange={(event) => {
-                      const timePart = event.target.value;
-                      const datePart = manualFlightData.arrivalTime ? manualFlightData.arrivalTime.split('T')[0] : format(new Date(), 'yyyy-MM-dd');
-                      setManualFlightData((prev) => ({ ...prev, arrivalTime: datePart + 'T' + timePart }));
-                    }}
-                  />
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <Label htmlFor="manual-departure-time" className="text-sm text-[rgba(13,61,57,0.65)] font-medium">Departure Time</Label>
+                    <Input
+                      id="manual-departure-time"
+                      type="time"
+                      value={manualFlightData.outboundDepartTime}
+                      onChange={(event) =>
+                        setManualFlightData((prev) => ({ ...prev, outboundDepartTime: event.target.value }))
+                      }
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="manual-arrival-time" className="text-sm text-[rgba(13,61,57,0.65)] font-medium">Arrival Time</Label>
+                    <Input
+                      id="manual-arrival-time"
+                      type="time"
+                      value={manualFlightData.outboundArriveTime}
+                      onChange={(event) =>
+                        setManualFlightData((prev) => ({ ...prev, outboundArriveTime: event.target.value }))
+                      }
+                    />
+                    {manualFlightData.outboundDepartTime &&
+                      manualFlightData.outboundArriveTime &&
+                      manualFlightData.outboundArriveTime < manualFlightData.outboundDepartTime && (
+                        <p className="text-xs text-[rgba(13,61,57,0.55)]">Arrives the next day</p>
+                      )}
+                  </div>
                 </div>
               </div>
+
+              {/* Return leg */}
+              {!editingFlight && manualTripType === "roundtrip" && (
+                <div className="space-y-3 border-t border-[rgba(13,148,136,0.12)] pt-3">
+                  <p className="text-xs font-semibold text-[#0D3D39]">Return flight</p>
+                  <div className="space-y-1">
+                    <Label className="text-sm text-[rgba(13,61,57,0.65)] font-medium">
+                      Return Date <span className="text-destructive ml-0.5">*</span>
+                    </Label>
+                    <Popover>
+                      <PopoverTrigger asChild>
+                        <Button
+                          variant="outline"
+                          type="button"
+                          className={cn(
+                            "w-full justify-start text-left font-normal h-auto py-2.5",
+                            !manualFlightData.returnDate && "text-muted-foreground",
+                            "hover:bg-[rgba(13,148,136,0.05)] focus-visible:ring-2 focus-visible:ring-[#0D9488]/40 focus-visible:ring-offset-2",
+                          )}
+                        >
+                          <CalendarIcon className="mr-2 h-4 w-4 opacity-60" />
+                          {manualFlightData.returnDate
+                            ? format(new Date(`${manualFlightData.returnDate}T00:00`), "MMM d, yyyy")
+                            : <span className="text-muted-foreground">Select return date</span>}
+                        </Button>
+                      </PopoverTrigger>
+                      <PopoverContent className="w-auto p-3" align="start">
+                        <Calendar
+                          mode="single"
+                          defaultMonth={manualFlightData.returnDate ? new Date(`${manualFlightData.returnDate}T00:00`) : undefined}
+                          selected={manualFlightData.returnDate ? new Date(`${manualFlightData.returnDate}T00:00`) : undefined}
+                          onSelect={(date) => {
+                            if (date) {
+                              setManualFlightData((prev) => ({ ...prev, returnDate: format(date, "yyyy-MM-dd") }));
+                            }
+                          }}
+                        />
+                      </PopoverContent>
+                    </Popover>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <Label htmlFor="manual-return-departure-time" className="text-sm text-[rgba(13,61,57,0.65)] font-medium">Departure Time</Label>
+                      <Input
+                        id="manual-return-departure-time"
+                        type="time"
+                        value={manualFlightData.returnDepartTime}
+                        onChange={(event) =>
+                          setManualFlightData((prev) => ({ ...prev, returnDepartTime: event.target.value }))
+                        }
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="manual-return-arrival-time" className="text-sm text-[rgba(13,61,57,0.65)] font-medium">Arrival Time</Label>
+                      <Input
+                        id="manual-return-arrival-time"
+                        type="time"
+                        value={manualFlightData.returnArriveTime}
+                        onChange={(event) =>
+                          setManualFlightData((prev) => ({ ...prev, returnArriveTime: event.target.value }))
+                        }
+                      />
+                      {manualFlightData.returnDepartTime &&
+                        manualFlightData.returnArriveTime &&
+                        manualFlightData.returnArriveTime < manualFlightData.returnDepartTime && (
+                          <p className="text-xs text-[rgba(13,61,57,0.55)]">Arrives the next day</p>
+                        )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <Label htmlFor="manual-return-flight-number" className="text-sm text-[rgba(13,61,57,0.65)] font-medium">
+                      Return Flight Number <span className="text-[rgba(13,61,57,0.4)] font-normal">(optional)</span>
+                    </Label>
+                    <Input
+                      id="manual-return-flight-number"
+                      placeholder="e.g., AA124"
+                      value={manualFlightData.returnFlightNumber}
+                      onChange={(event) =>
+                        setManualFlightData((prev) => ({ ...prev, returnFlightNumber: event.target.value }))
+                      }
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Optional Details */}
